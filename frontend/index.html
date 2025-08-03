@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>WhyMath AI - The Perfect Arc</title>
     <script src="https://cdn.tailwindcss.com"></script>
-    <!-- GSAP Animation Libraries -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/gsap.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.2/MotionPathPlugin.min.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -15,10 +14,12 @@
         body { font-family: 'Inter', sans-serif; overflow: hidden; }
         .chat-bubble { animation: fadeIn 0.5s forwards; }
         @keyframes fadeIn { to { opacity: 1; transform: translateY(0); } }
-        canvas { touch-action: none; }
+        canvas { touch-action: none; background-color: #1a202c; }
         .slider-container { background-color: rgba(255, 255, 255, 0.1); border-radius: 8px; padding: 12px; }
         input[type="range"]::-webkit-slider-thumb { background: #22d3ee; }
         input[type="range"]::-moz-range-thumb { background: #22d3ee; }
+        #equation-display { font-family: 'Courier New', Courier, monospace; letter-spacing: 2px; opacity: 0; }
+        .highlight { color: #fbbf24; transform: scale(1.1); display: inline-block; transition: all 0.2s ease-in-out; }
     </style>
 </head>
 <body class="bg-gray-900 text-white">
@@ -32,246 +33,116 @@
             </div>
             <div id="chat-log" class="flex-1 overflow-y-auto space-y-4 pr-2 flex flex-col"></div>
         </div>
-
         <div id="interactive-panel" class="w-full md:w-2/3 h-1/2 md:h-full bg-gray-900 flex flex-col items-center justify-center p-4">
-            <canvas id="main-canvas" class="w-full flex-1 rounded-lg"></canvas>
+            <div id="equation-display" class="text-2xl md:text-4xl text-gray-400 h-16 text-center"></div>
+            <canvas id="main-canvas" class="w-full h-full rounded-lg"></canvas>
             <div id="controls" class="w-full max-w-2xl mt-4 space-y-3"></div>
         </div>
     </div>
 
     <script>
         // --- GLOBAL STATE & SETUP ---
-        const chatLog = document.getElementById('chat-log');
-        const statusEl = document.getElementById('status');
-        const moduleTitleEl = document.getElementById('module-title');
-        const canvas = document.getElementById('main-canvas');
-        const controlsContainer = document.getElementById('controls');
-        const ctx = canvas.getContext('2d');
+        const ui = { chatLog: document.getElementById('chat-log'), status: document.getElementById('status'), moduleTitle: document.getElementById('module-title'), canvas: document.getElementById('main-canvas'), controls: document.getElementById('controls'), equation: document.getElementById('equation-display'), ctx: document.getElementById('main-canvas').getContext('2d') };
         let socket;
         let appState = { currentModule: 0 };
         let animationFrameId;
+        let simState = {};
 
-        // --- WEBSOCKET LOGIC ---
+        // --- WEBSOCKET & MESSAGING ---
         function connect() {
-            // Your WebSocket logic remains the same
             socket = new WebSocket("ws://localhost:8000/ws");
-            socket.onopen = () => { statusEl.textContent = "Connected"; statusEl.style.color = "#34D399"; };
-            socket.onclose = () => { statusEl.textContent = "Disconnected"; statusEl.style.color = "#F87171"; };
-            socket.onerror = (error) => { console.error("WebSocket Error:", error); statusEl.textContent = "Error"; };
+            socket.onopen = () => { ui.status.textContent = "Connected"; ui.status.style.color = "#34D399"; };
+            socket.onclose = () => { ui.status.textContent = "Disconnected"; ui.status.style.color = "#F87171"; addMessage("Connection lost. Please refresh.", "ai"); };
+            socket.onerror = (error) => { console.error("WebSocket Error:", error); ui.status.textContent = "Connection Failed"; addMessage("Could not connect to the server.", "ai"); };
             socket.onmessage = (event) => {
                 try {
                     const message = JSON.parse(event.data);
                     switch(message.type) {
-                        case "SET_MODULE":
-                            appState.currentModule = message.payload.module_id;
-                            moduleTitleEl.textContent = `Module ${message.payload.module_id}: ${message.payload.title}`;
-                            addMessage(message.payload.welcome_message, 'ai');
-                            initializeModule(message.payload.interactive);
-                            break;
+                        case "SET_MODULE": handleSetModule(message.payload); break;
                         case "AI_RESPONSE": addMessage(message.payload.text, 'ai'); break;
-                        case "ERROR": addMessage(`Server Error: ${message.payload.message}`, 'ai'); break;
                     }
                 } catch (e) { console.error("Failed to process server message:", e); }
             };
         }
+        function addMessage(text, type = 'ai') { const bubble = document.createElement('div'); bubble.innerHTML = text.replace(/\n/g, '<br>'); bubble.className = 'chat-bubble p-3 rounded-lg max-w-xs md:max-w-md opacity-0 transform translate-y-5'; if (type === 'ai') { bubble.classList.add('bubble-ai', 'bg-blue-500/20', 'self-start'); } else { bubble.classList.add('bubble-event', 'bg-gray-700', 'self-end'); } ui.chatLog.appendChild(bubble); ui.chatLog.scrollTop = ui.chatLog.scrollHeight; }
+        function sendEventToServer(eventType, details) { if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ event: eventType, details: details })); }
 
-        function addMessage(text, type = 'ai') {
-            const bubble = document.createElement('div');
-            bubble.innerHTML = text.replace(/\n/g, '<br>');
-            bubble.className = 'chat-bubble p-3 rounded-lg max-w-xs md:max-w-md opacity-0 transform translate-y-5';
-            if (type === 'ai') bubble.classList.add('bubble-ai', 'bg-blue-500/20', 'self-start');
-            else bubble.classList.add('bubble-event', 'bg-gray-700', 'self-end');
-            chatLog.appendChild(bubble);
-            chatLog.scrollTop = chatLog.scrollHeight;
-        }
-
-        function sendEventToServer(eventType, details) {
-            if (socket && socket.readyState === WebSocket.OPEN) {
-                socket.send(JSON.stringify({ event: eventType, details: details }));
+        // --- MODULE & CANVAS ROUTING ---
+        function handleSetModule(payload) {
+            appState.currentModule = payload.module_id;
+            ui.moduleTitle.textContent = `Module ${payload.module_id}: ${payload.title}`;
+            addMessage(payload.welcome_message, 'ai');
+            if (payload.transition_data) {
+                runRevealAnimation(payload.transition_data, () => initializeModule(payload.interactive));
+            } else {
+                initializeModule(payload.interactive);
             }
         }
 
-        // --- MODULE & CANVAS ROUTING ---
         function initializeModule(interactiveName) {
             if (animationFrameId) cancelAnimationFrame(animationFrameId);
-            controlsContainer.innerHTML = '';
+            ui.controls.innerHTML = '';
+            ui.equation.style.opacity = 0;
             if (interactiveName === "CannonChallenge") setupCannonChallenge();
+            else if (interactiveName === "EquationOverlay") setupEquationOverlay();
+            else if (interactiveName === "RocketLander") setupRocketLander();
         }
 
-        // --- MODULE 1: CANNON CHALLENGE ---
-        let cannonState = {};
+        // --- DRAWING HELPERS ---
+        function drawPath(path, color, lineWidth, dash = []) { const { ctx } = ui; ctx.strokeStyle = color; ctx.lineWidth = lineWidth; ctx.setLineDash(dash); ctx.beginPath(); if(path.length > 0) { ctx.moveTo(path[0].x, path[0].y); for(const p of path) { ctx.lineTo(p.x, p.y); } } ctx.stroke(); ctx.setLineDash([]); }
+        function drawCannon({ cannon }) { const { ctx } = ui; ctx.save(); ctx.translate(cannon.x, cannon.y); ctx.rotate(cannon.angle); ctx.fillStyle = '#a0aec0'; ctx.fillRect(-15, -10, 40, 20); ctx.fillStyle = '#718096'; ctx.beginPath(); ctx.arc(0, 0, ui.canvas.clientWidth * 0.02, 0, 2 * Math.PI); ctx.fill(); ctx.restore(); }
 
-        function setupCannonChallenge() {
-            cannonState = {
-                a: -0.003, b: 1.5, c: 50,
-                cannon: { x: 50, y: 0, recoil: 0 },
-                target: { x: 0, y: 0 },
-                projectile: { x: -100, y: -100, radius: 6, active: false },
-                muzzleFlash: { alpha: 0, size: 0 }
-            };
+        // --- MODULE 1: MASTERY CHALLENGE ---
+        function setupCannonChallenge() { const w = ui.canvas.clientWidth, h = ui.canvas.clientHeight; simState = { a: -0.003, b: 1.5, c: 50, cannon: { x: w * 0.05, y: 0, angle: 0 }, projectile: { active: false }, targets: [ { id: 1, x: w * 0.4, y: h * 0.4, size: w * 0.03, hit: false }, { id: 2, x: w * 0.65, y: h * 0.6, size: w * 0.03, hit: false }, { id: 3, x: w * 0.9, y: h * 0.25, size: w * 0.03, hit: false } ], lastTrajectoryPath: [] }; createSliders(false); const fireButton = document.createElement('button'); fireButton.textContent = 'Fire!'; fireButton.className = 'w-full py-3 bg-cyan-500 hover:bg-cyan-600 rounded-lg font-bold transition-colors mt-2'; fireButton.onclick = fireCannon; ui.controls.appendChild(fireButton); startAnimationLoop(drawCannonChallenge); }
+        function fireCannon() { if (simState.projectile.active) return; const { a, b, c, cannon } = simState; sendEventToServer('fire_cannon', { a, b, c }); simState.lastTrajectoryPath = []; const path = []; for (let x_offset = 0; x_offset < ui.canvas.clientWidth * 1.2; x_offset++) { const y_offset = -(a * x_offset * x_offset + b * x_offset); const p = { x: cannon.x + x_offset, y: cannon.y + y_offset }; path.push(p); if (x_offset % 3 === 0) simState.lastTrajectoryPath.push(p); } simState.projectile = { ...simState.projectile, x: cannon.x, y: cannon.y, active: true }; const tween = gsap.to(simState.projectile, { motionPath: { path: path, align: "self" }, duration: 2.5, ease: "power1.in", onUpdate: function() { const h = ui.canvas.clientHeight; const currentTarget = simState.targets.find(t => !t.hit); if (currentTarget) { const targetScreenY = h - (h * 0.05) - currentTarget.y; const dist = Math.hypot(simState.projectile.x - currentTarget.x, simState.projectile.y - targetScreenY); if (dist < (currentTarget.size / 2) + 8) { currentTarget.hit = true; sendEventToServer('target_hit', { a: simState.a, b: simState.b, c: simState.c }); gsap.to(currentTarget, { size: 0, opacity: 0, duration: 0.4, ease: "power2.in" }); tween.kill(); simState.projectile.active = false; } } }, onComplete: () => { simState.projectile.active = false; sendEventToServer('target_miss', { a, b, c }); } }); }
+        function drawCannonChallenge() { const w = ui.canvas.clientWidth, h = ui.canvas.clientHeight; ui.ctx.clearRect(0, 0, w, h); simState.cannon.y = h - (h * 0.05) - simState.c; const groundHeight = h * 0.05; ui.ctx.fillStyle = '#2d3748'; ui.ctx.fillRect(0, h - groundHeight, w, groundHeight); if (simState.lastTrajectoryPath.length > 0) { drawPath(simState.lastTrajectoryPath, 'rgba(150, 150, 150, 0.4)', 2, [2, 8]); } const currentTarget = simState.targets.find(t => !t.hit); if (currentTarget) { const target = currentTarget; const grad = ui.ctx.createRadialGradient(target.x, h - groundHeight - target.y, target.size * 0.1, target.x, h - groundHeight - target.y, target.size / 2); grad.addColorStop(0, '#fc8181'); grad.addColorStop(1, '#c53030'); ui.ctx.fillStyle = grad; ui.ctx.globalAlpha = target.opacity ?? 1; ui.ctx.beginPath(); ui.ctx.arc(target.x, h - groundHeight - target.y, target.size / 2, 0, 2 * Math.PI); ui.ctx.fill(); ui.ctx.globalAlpha = 1; } const cannon = { ...simState.cannon, angle: Math.atan(-simState.b) }; drawCannon( { cannon } ); if (simState.projectile.active) { const proj = simState.projectile; const pGrad = ui.ctx.createRadialGradient(proj.x, proj.y, 1, proj.x, proj.y, 8); pGrad.addColorStop(0, '#fffbe0'); pGrad.addColorStop(1, '#f6e05e'); ui.ctx.fillStyle = pGrad; ui.ctx.beginPath(); ui.ctx.arc(proj.x, proj.y, 8, 0, 2 * Math.PI); ui.ctx.fill(); } }
 
+        // --- MODULE 2: EQUATION OVERLAY ---
+        function runRevealAnimation(transitionData, onComplete) { simState.a = transitionData.a; simState.b = transitionData.b; simState.c = transitionData.c; simState.ghostPath = calculatePath(simState); const tl = gsap.timeline({ onComplete: onComplete }); tl.to(ui.controls, { opacity: 0, duration: 0.5 }).call(() => createSliders(true)).to(ui.controls, { opacity: 1, duration: 0.5 }).call(() => updateEquationDisplay()).to(ui.equation, { opacity: 1, duration: 1.0, ease: "power2.inOut" }); }
+        function setupEquationOverlay() { createSliders(true); startAnimationLoop(drawEquationOverlay); }
+        function drawEquationOverlay() { const w = ui.canvas.clientWidth, h = ui.canvas.clientHeight; ui.ctx.clearRect(0, 0, w, h); simState.cannon.x = w * 0.05; simState.cannon.y = h - (h * 0.05) - simState.c; const groundHeight = h * 0.05; ui.ctx.fillStyle = '#2d3748'; ui.ctx.fillRect(0, h - groundHeight, w, groundHeight); drawPath(simState.ghostPath, 'rgba(246, 224, 94, 0.5)', 4, [10, 10]); const livePath = calculatePath(simState); drawPath(livePath, 'rgba(255, 255, 255, 0.7)', 2); const cannon = { ...simState.cannon, angle: Math.atan(-simState.b) }; drawCannon({ cannon }); updateEquationDisplay(); }
+        function updateEquationDisplay(highlight = null) { const { a, b, c } = simState; const a_class = highlight === 'a' ? 'highlight' : ''; const b_class = highlight === 'b' ? 'highlight' : ''; const c_class = highlight === 'c' ? 'highlight' : ''; ui.equation.innerHTML = `y = <span id="eq-a" class="${a_class}">${a.toFixed(3)}</span>x² + <span id="eq-b" class="${b_class}">${b.toFixed(1)}</span>x + <span id="eq-c" class="${c_class}">${c.toFixed(0)}</span>`; }
+
+        // --- MODULE 3: ROCKET LANDER ---
+        function setupRocketLander() { startAnimationLoop(drawRocketLander); }
+        function drawRocketLander() { const w = ui.canvas.clientWidth, h = ui.canvas.clientHeight; ui.ctx.clearRect(0, 0, w, h); ui.ctx.fillStyle = "#e2e8f0"; ui.ctx.textAlign = "center"; ui.ctx.font = "24px Inter"; ui.ctx.fillText("Module 3: The Rocket Lander", w / 2, h / 2); ui.ctx.font = "16px Inter"; ui.ctx.fillText("(Coming Soon!)", w / 2, h / 2 + 30); }
+        
+        // --- SHARED HELPERS ---
+        function calculatePath({a, b, c, cannon}) { const path = []; for (let x_offset = 0; x_offset < ui.canvas.clientWidth * 1.2; x_offset++) { const y_offset = -(a * x_offset * x_offset + b * x_offset); path.push({ x: cannon.x + x_offset, y: cannon.y + y_offset }); } return path; }
+        function createSliders(useFormalLabels) {
+            ui.controls.innerHTML = '';
             const createSlider = (name, label, min, max, step, value) => {
                 const id = `slider-${name}`;
                 const container = document.createElement('div');
                 container.className = 'slider-container flex items-center space-x-4';
-                container.innerHTML = `<label for="${id}" class="w-24 font-mono text-sm">${label}:</label><input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${value}" class="w-full"><span id="value-${name}" class="w-20 text-right font-mono">${parseFloat(value).toFixed(4)}</span>`;
-                controlsContainer.appendChild(container);
+                container.innerHTML = `<label for="${id}" class="w-24 font-mono">${label}:</label><input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${value}" class="w-full"><span id="value-${name}" class="w-16 text-right">${value}</span>`;
+                ui.controls.appendChild(container);
                 const slider = document.getElementById(id);
-                const valueEl = document.getElementById(`value-${name}`);
+                
                 slider.addEventListener('input', () => {
-                    const numValue = parseFloat(slider.value);
-                    cannonState[name] = numValue;
-                    valueEl.textContent = numValue.toFixed(name === 'a' ? 4 : 1);
+                    simState[name] = parseFloat(slider.value);
+                    document.getElementById(`value-${name}`).textContent = slider.value;
+                    if (appState.currentModule === 2) {
+                        sendEventToServer('slider_change', { coefficient: name, value: simState[name] });
+                        updateEquationDisplay(name);
+                    }
                 });
+
+                if (appState.currentModule === 2) {
+                    slider.addEventListener('mouseover', () => updateEquationDisplay(name));
+                    slider.addEventListener('mouseout', () => updateEquationDisplay(null));
+                }
             };
-
-            createSlider('a', 'Control A', -0.01, 0, 0.0001, cannonState.a);
-            createSlider('b', 'Control B', -5, 5, 0.1, cannonState.b);
-            createSlider('c', 'Control C', 0, 200, 1, cannonState.c);
-
-            // Hide Control C slider and value initially as per the prompt
-            const sliderC = document.getElementById('slider-c').parentElement;
-            sliderC.style.display = 'none';
-
-            const fireButton = document.createElement('button');
-            fireButton.textContent = 'Fire!';
-            fireButton.className = 'w-full py-3 bg-cyan-500 hover:bg-cyan-600 rounded-lg font-bold transition-colors mt-2';
-            fireButton.onclick = fireCannon;
-            controlsContainer.appendChild(fireButton);
-
-            startAnimationLoop();
+            createSlider('a', useFormalLabels ? 'a' : 'Control A', -0.01, -0.001, 0.0005, simState.a);
+            createSlider('b', useFormalLabels ? 'b' : 'Control B', -5, 5, 0.1, simState.b);
+            createSlider('c', useFormalLabels ? 'c' : 'Control C', 0, ui.canvas.clientHeight * 0.8, 1, simState.c);
         }
 
-        function fireCannon() {
-            if (cannonState.projectile.active) return;
+        function startAnimationLoop(drawFunction) { if (animationFrameId) cancelAnimationFrame(animationFrameId); function animate() { drawFunction(); animationFrameId = requestAnimationFrame(animate); } animate(); }
+        function setupCanvasSizing() { const dpr = window.devicePixelRatio || 1; const rect = ui.canvas.getBoundingClientRect(); ui.canvas.width = rect.width * dpr; ui.canvas.height = rect.height * dpr; ui.ctx.scale(dpr, dpr); }
+        window.addEventListener('resize', () => { setupCanvasSizing(); if(appState.currentModule > 0) initializeModule(appState.currentModule === 1 ? 'CannonChallenge' : 'EquationOverlay'); });
+        window.onload = () => { setupCanvasSizing(); connect(); };
 
-            const { a, b, c, cannon } = cannonState;
-            sendEventToServer('fire_cannon', { a, b, c });
-
-            cannonState.projectile.x = cannon.x;
-            cannonState.projectile.y = cannon.y;
-            cannonState.projectile.active = true;
-            
-            // --- GSAP ANIMATIONS ---
-            gsap.timeline()
-                .to(cannonState.muzzleFlash, { alpha: 1, size: 30, duration: 0.1, ease: "power2.out" })
-                .to(cannonState.muzzleFlash, { alpha: 0, size: 0, duration: 0.3, ease: "power2.in" })
-                // FIX: Animate the `recoil` property of cannonState.cannon instead of a non-existent `cannon.node`
-                .to(cannonState.cannon, { recoil: -15, duration: 0.08, yoyo: true, repeat: 1, ease: "power2.out" }, 0);
-            
-            const path = [];
-            // Use clientWidth from the scaled canvas for accuracy
-            for (let x_offset = 0; x_offset < canvas.getBoundingClientRect().width; x_offset++) {
-                const y_offset = -(a * x_offset * x_offset + b * x_offset);
-                path.push({ x: cannon.x + x_offset, y: cannon.y + y_offset });
-            }
-
-            gsap.to(cannonState.projectile, {
-                motionPath: {
-                    path: path,
-                    align: "self",
-                },
-                duration: 2.5,
-                ease: "power1.in",
-                onComplete: () => {
-                    cannonState.projectile.active = false;
-                    cannonState.projectile.x = -100;
-                }
-            });
-        }
-        
-        // The rest of your JavaScript (animate loop, canvas sizing, etc.) is fine
-        // and does not need changes. It's included here for completeness.
-        
-        function startAnimationLoop() {
-            function animate() {
-                // Use the unscaled width/height for calculations
-                const w = canvas.getBoundingClientRect().width;
-                const h = canvas.getBoundingClientRect().height;
-
-                // Set canvas drawing buffer size once, then clear
-                const dpr = window.devicePixelRatio || 1;
-                canvas.width = w * dpr;
-                canvas.height = h * dpr;
-                ctx.scale(dpr, dpr);
-                ctx.clearRect(0, 0, w, h);
-                
-                // Update positions
-                cannonState.cannon.y = h - 20 - cannonState.c;
-                cannonState.target.x = w - 100;
-                cannonState.target.y = h - 70;
-
-                // Draw static elements
-                ctx.fillStyle = '#4a5568'; // Ground
-                ctx.fillRect(0, h - 20, w, 20);
-
-                ctx.fillStyle = '#f56565'; // Target
-                ctx.fillRect(cannonState.target.x - 15, cannonState.target.y - 15, 30, 30);
-                
-                // Draw Cannon
-                ctx.save();
-                // Apply recoil animation value here
-                ctx.translate(cannonState.cannon.x + cannonState.cannon.recoil, cannonState.cannon.y);
-                ctx.fillStyle = '#a0aec0';
-                ctx.beginPath();
-                ctx.arc(0, 0, 20, 0, 2 * Math.PI);
-                ctx.fill();
-                ctx.restore();
-
-                // Draw Muzzle Flash
-                if (cannonState.muzzleFlash.alpha > 0) {
-                    ctx.save();
-                    ctx.translate(cannonState.cannon.x + cannonState.cannon.recoil, cannonState.cannon.y);
-                    ctx.fillStyle = `rgba(255, 235, 59, ${cannonState.muzzleFlash.alpha})`;
-                    ctx.beginPath();
-                    ctx.arc(25, 0, cannonState.muzzleFlash.size, 0, 2 * Math.PI);
-                    ctx.fill();
-                    ctx.restore();
-                }
-
-                // Draw Trajectory Preview
-                const { a, b } = cannonState;
-                ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
-                ctx.lineWidth = 2;
-                ctx.setLineDash([5, 15]);
-                ctx.beginPath();
-                ctx.moveTo(cannonState.cannon.x, cannonState.cannon.y);
-                for (let x_offset = 1; x_offset < w; x_offset++) {
-                    const y_offset = -(a * x_offset * x_offset + b * x_offset);
-                    const newY = cannonState.cannon.y + y_offset;
-                    if (newY > h) break; // Stop drawing if it goes off-screen
-                    ctx.lineTo(cannonState.cannon.x + x_offset, newY);
-                }
-                ctx.stroke();
-                ctx.setLineDash([]);
-
-                // Draw active projectile
-                if (cannonState.projectile.active) {
-                    ctx.fillStyle = '#f6e05e';
-                    ctx.beginPath();
-                    ctx.arc(cannonState.projectile.x, cannonState.projectile.y, cannonState.projectile.radius, 0, 2 * Math.PI);
-                    ctx.fill();
-                }
-
-                animationFrameId = requestAnimationFrame(animate);
-            }
-            animate();
-        }
-
-        function setupCanvasSizing() {
-            // This logic is now handled inside the animate loop to be more robust
-            // but we keep the event listener to trigger a redraw.
-            if (!animationFrameId) {
-                // If the loop isn't running, start it
-                 if (appState.currentModule === 1) startAnimationLoop();
-            }
-        }
-        
-        window.addEventListener('resize', setupCanvasSizing);
-        
-        window.onload = () => {
-            connect();
-        };
     </script>
 </body>
 </html>
